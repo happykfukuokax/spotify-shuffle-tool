@@ -1,0 +1,414 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Spotify プレイリスト横断シャッフルツール（PKCE版）</title>
+<style>
+  :root { color-scheme: light dark; }
+  body { font-family: system-ui, -apple-system, "Hiragino Kaku Gothic ProN", sans-serif; margin: 0; padding: 24px; line-height: 1.6; }
+  main { max-width: 760px; margin: 0 auto; }
+  h1 { font-size: 1.4rem; }
+  h2 { font-size: 1.1rem; margin-top: 2em; }
+  .card { border: 1px solid #8884; border-radius: 8px; padding: 16px; margin: 16px 0; }
+  label { display: block; margin: 8px 0 4px; font-weight: 600; }
+  input[type="text"] { width: 100%; box-sizing: border-box; padding: 8px; font-size: 1rem; }
+  code { background: #8882; padding: 2px 6px; border-radius: 4px; word-break: break-all; }
+  button { padding: 10px 18px; font-size: 1rem; border-radius: 6px; border: 1px solid #8886; cursor: pointer; margin: 8px 8px 8px 0; }
+  button.primary { background: #1db954; color: #fff; border: none; font-weight: 700; }
+  button:disabled { opacity: .5; cursor: not-allowed; }
+  .warn { background: #f6c34333; border: 1px solid #f6c343; border-radius: 6px; padding: 10px 14px; }
+  .hidden { display: none; }
+  #log { white-space: pre-wrap; font-family: ui-monospace, monospace; font-size: .85rem; background: #8881; border-radius: 6px; padding: 10px; max-height: 240px; overflow-y: auto; }
+  .playlist-item { display: flex; gap: 8px; align-items: baseline; padding: 4px 0; border-bottom: 1px solid #8882; }
+  .playlist-item .count { color: #888; font-size: .85rem; }
+  .small { font-size: .85rem; color: #888; }
+</style>
+</head>
+<body>
+<main>
+  <h1>Spotify プレイリスト横断シャッフルツール</h1>
+  <p>複数のSpotifyプレイリストの曲を全部集めてシャッフルし、新しいプレイリストとして保存するツールです。サーバー不要・このHTMLファイルだけで動きます（認証はPKCE方式で、Client Secretは使いません）。</p>
+
+  <div id="fileWarning" class="warn hidden">
+    <strong>注意：</strong> このファイルを <code>file://</code> で直接開くと、Spotifyのログイン画面から戻ってくることができません。
+    ローカルの簡易サーバー（例：<code>python3 -m http.server 8000</code> で開いて <code>http://127.0.0.1:8000/</code> からアクセス）か、
+    GitHub PagesなどのHTTPSのURLで開いてください。
+  </div>
+
+  <!-- Step 1: setup & login -->
+  <section id="setupCard" class="card">
+    <h2>1. セットアップとログイン</h2>
+    <p>
+      あらかじめ <a href="https://developer.spotify.com/dashboard" target="_blank" rel="noopener">Spotify for Developers</a> で
+      ご自身のアプリを作成し、<strong>Redirect URI</strong> に次のURLを登録してください（このページを開いているURLそのものです）：
+    </p>
+    <p><code id="redirectUri"></code></p>
+    <label for="clientId">あなたの Client ID</label>
+    <input type="text" id="clientId" placeholder="Spotify開発者ダッシュボードで取得した Client ID" autocomplete="off">
+    <p class="small">Client IDは秘密情報ではありません（公開鍵のようなものです）。入力値はこのブラウザの localStorage に保存され、次回から自動入力されます。トークン類は保存されません。</p>
+    <button id="loginBtn" class="primary">Spotifyでログイン</button>
+    <span id="loginStatus"></span>
+  </section>
+
+  <!-- Step 2: select playlists -->
+  <section id="mainCard" class="card hidden">
+    <h2>2. 混ぜたいプレイリストを選ぶ</h2>
+    <p id="profileLine"></p>
+    <div id="playlistList">読み込み中…</div>
+
+    <label><input type="checkbox" id="dedupe" checked> 複数プレイリストに入っている同じ曲を1曲にまとめる</label>
+    <label><input type="checkbox" id="makePublic"> 作成するプレイリストを公開にする</label>
+
+    <label for="newName">新しいプレイリスト名</label>
+    <input type="text" id="newName" value="Shuffled Mix">
+
+    <div>
+      <button id="shuffleBtn" class="primary">シャッフルして新規プレイリスト作成</button>
+      <button id="logoutBtn">ログアウト</button>
+    </div>
+    <div id="log"></div>
+    <p id="resultLine"></p>
+  </section>
+
+  <p class="small">
+    このツールはSpotify公式のものではありません。Spotify Web APIを使い、あなた自身のClient IDで、あなた自身のアカウントに対して動作します。
+    アクセストークンはメモリ内でのみ保持され、ページを再読み込みするとログアウト状態に戻ります。
+  </p>
+</main>
+
+<script>
+'use strict';
+/* ===== 設定 ===== */
+const AUTH_URL  = 'https://accounts.spotify.com/authorize';
+const TOKEN_URL = 'https://accounts.spotify.com/api/token';
+const API_BASE  = 'https://api.spotify.com/v1';
+const SCOPES = [
+  'user-read-private',
+  'playlist-read-private',
+  'playlist-read-collaborative',
+  'playlist-modify-public',
+  'playlist-modify-private'
+].join(' ');
+
+/* トークンはメモリ内のみ保持（永続化しない） */
+let accessToken = null;
+let refreshToken = null;
+let tokenExpiresAt = 0;
+let myUserId = null;
+
+/* ===== ユーティリティ ===== */
+const $ = (id) => document.getElementById(id);
+function log(msg) {
+  const el = $('log');
+  el.textContent += (el.textContent ? '\n' : '') + msg;
+  el.scrollTop = el.scrollHeight;
+}
+function base64UrlEncode(bytes) {
+  let s = '';
+  new Uint8Array(bytes).forEach((b) => { s += String.fromCharCode(b); });
+  return btoa(s).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+}
+function randomString(length) {
+  const chars = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~';
+  const arr = new Uint8Array(length);
+  crypto.getRandomValues(arr);
+  return Array.from(arr, (b) => chars[b % chars.length]).join('');
+}
+async function makeCodeChallenge(verifier) {
+  const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(verifier));
+  return base64UrlEncode(digest);
+}
+function redirectUri() {
+  return window.location.origin + window.location.pathname;
+}
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+/* ===== PKCEログイン ===== */
+async function startLogin() {
+  const clientId = $('clientId').value.trim();
+  if (!clientId) { alert('Client IDを入力してください'); return; }
+  localStorage.setItem('spotify_client_id', clientId);
+
+  const verifier = randomString(64);
+  const state = randomString(16);
+  sessionStorage.setItem('pkce_verifier', verifier);
+  sessionStorage.setItem('oauth_state', state);
+
+  const params = new URLSearchParams({
+    response_type: 'code',
+    client_id: clientId,
+    scope: SCOPES,
+    redirect_uri: redirectUri(),
+    state: state,
+    code_challenge_method: 'S256',
+    code_challenge: await makeCodeChallenge(verifier)
+  });
+  window.location.href = AUTH_URL + '?' + params.toString();
+}
+
+async function exchangeCode(code) {
+  const clientId = localStorage.getItem('spotify_client_id') || '';
+  const verifier = sessionStorage.getItem('pkce_verifier');
+  sessionStorage.removeItem('pkce_verifier');
+  sessionStorage.removeItem('oauth_state');
+  const body = new URLSearchParams({
+    grant_type: 'authorization_code',
+    code: code,
+    redirect_uri: redirectUri(),
+    client_id: clientId,
+    code_verifier: verifier
+  });
+  const res = await fetch(TOKEN_URL, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+    body: body
+  });
+  if (!res.ok) throw new Error('トークン取得に失敗しました (' + res.status + ')');
+  const data = await res.json();
+  accessToken = data.access_token;
+  refreshToken = data.refresh_token || null;
+  tokenExpiresAt = Date.now() + (data.expires_in - 60) * 1000;
+}
+
+async function refreshAccessToken() {
+  if (!refreshToken) return false;
+  const clientId = localStorage.getItem('spotify_client_id') || '';
+  const body = new URLSearchParams({
+    grant_type: 'refresh_token',
+    refresh_token: refreshToken,
+    client_id: clientId
+  });
+  const res = await fetch(TOKEN_URL, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+    body: body
+  });
+  if (!res.ok) return false;
+  const data = await res.json();
+  accessToken = data.access_token;
+  if (data.refresh_token) refreshToken = data.refresh_token;
+  tokenExpiresAt = Date.now() + (data.expires_in - 60) * 1000;
+  return true;
+}
+
+/* ===== API呼び出し ===== */
+async function api(path, options = {}, retry = 0) {
+  if (!accessToken) throw new Error('ログインしていません');
+  if (Date.now() > tokenExpiresAt) {
+    if (!(await refreshAccessToken())) throw new Error('トークンの有効期限が切れました。再ログインしてください');
+  }
+  const res = await fetch(API_BASE + path, {
+    ...options,
+    headers: {
+      'Authorization': 'Bearer ' + accessToken,
+      'Content-Type': 'application/json',
+      ...(options.headers || {})
+    }
+  });
+  if (res.status === 401 && retry === 0 && (await refreshAccessToken())) {
+    return api(path, options, retry + 1);
+  }
+  if (res.status === 429 && retry < 3) {
+    const wait = (parseInt(res.headers.get('Retry-After') || '2', 10) || 2) * 1000;
+    log('レート制限のため ' + (wait / 1000) + ' 秒待機します…');
+    await sleep(wait);
+    return api(path, options, retry + 1);
+  }
+  if (!res.ok) {
+    let detail = '';
+    try { detail = (await res.json())?.error?.message || ''; } catch (e) { /* ignore */ }
+    const err = new Error('APIエラー ' + res.status + (detail ? ': ' + detail : '') + ' (' + path + ')');
+    err.status = res.status;
+    throw err;
+  }
+  return res.status === 204 ? null : res.json();
+}
+
+/* ページネーションをたどって全件取得 */
+async function fetchAll(firstPath) {
+  const items = [];
+  let path = firstPath;
+  while (path) {
+    const data = await api(path);
+    items.push(...(data.items || []));
+    path = data.next ? data.next.replace(API_BASE, '') : null;
+  }
+  return items;
+}
+
+/* ===== プレイリスト取得 ===== */
+async function loadPlaylists() {
+  const me = await api('/me');
+  myUserId = me.id;
+  $('profileLine').textContent = 'ログイン中: ' + (me.display_name || me.id);
+  const playlists = await fetchAll('/me/playlists?limit=50');
+  const list = $('playlistList');
+  list.innerHTML = '';
+  if (playlists.length === 0) {
+    list.textContent = 'プレイリストが見つかりませんでした。';
+    return;
+  }
+  for (const pl of playlists) {
+    const count = (pl.items && pl.items.total != null) ? pl.items.total
+                : (pl.tracks && pl.tracks.total != null) ? pl.tracks.total : '?';
+    const row = document.createElement('label');
+    row.className = 'playlist-item';
+    const cb = document.createElement('input');
+    cb.type = 'checkbox';
+    cb.value = pl.id;
+    cb.dataset.name = pl.name;
+    const name = document.createElement('span');
+    name.textContent = pl.name;
+    const cnt = document.createElement('span');
+    cnt.className = 'count';
+    cnt.textContent = '(' + count + '曲)';
+    row.append(cb, name, cnt);
+    list.appendChild(row);
+  }
+}
+
+/* プレイリスト内の全曲を取得（2026年2月仕様変更後の /items を使用、旧 /tracks にフォールバック） */
+async function fetchPlaylistTracks(playlistId) {
+  try {
+    return await fetchAll('/playlists/' + playlistId + '/items?limit=100');
+  } catch (e) {
+    if (e.status === 404 || e.status === 403) {
+      return await fetchAll('/playlists/' + playlistId + '/tracks?limit=100');
+    }
+    throw e;
+  }
+}
+
+/* Fisher-Yates シャッフル */
+function shuffle(arr) {
+  const a = arr.slice();
+  const rand = new Uint32Array(a.length);
+  crypto.getRandomValues(rand);
+  for (let i = a.length - 1; i > 0; i--) {
+    const j = rand[i] % (i + 1);
+    [a[i], a[j]] = [a[j], a[i]];
+  }
+  return a;
+}
+
+/* ===== メイン処理 ===== */
+async function runShuffle() {
+  const checked = [...document.querySelectorAll('#playlistList input[type="checkbox"]:checked')];
+  if (checked.length === 0) { alert('プレイリストを1つ以上選んでください'); return; }
+  const btn = $('shuffleBtn');
+  btn.disabled = true;
+  $('log').textContent = '';
+  $('resultLine').textContent = '';
+  try {
+    /* 全曲取得 */
+    const seen = new Set();
+    const uris = [];
+    const dedupe = $('dedupe').checked;
+    for (const cb of checked) {
+      log('「' + cb.dataset.name + '」の曲を取得中…');
+      const entries = await fetchPlaylistTracks(cb.value);
+      let added = 0;
+      for (const entry of entries) {
+        const track = entry.item || entry.track; /* 新仕様は item、旧仕様は track */
+        if (!track || track.is_local || !track.uri) continue;
+        if (track.type && track.type !== 'track') continue; /* エピソード等は除外 */
+        if (dedupe && track.id) {
+          if (seen.has(track.id)) continue;
+          seen.add(track.id);
+        }
+        uris.push(track.uri);
+        added++;
+      }
+      log('  → ' + added + '曲');
+    }
+    if (uris.length === 0) { log('曲が取得できませんでした。'); return; }
+
+    /* シャッフル */
+    const shuffled = shuffle(uris);
+    log('合計 ' + shuffled.length + '曲をシャッフルしました。');
+
+    /* 新規プレイリスト作成（現行の /me/playlists、失敗時は旧 /users/{id}/playlists） */
+    const name = $('newName').value.trim() || 'Shuffled Mix';
+    let playlist;
+    try {
+      playlist = await api('/me/playlists', {
+        method: 'POST',
+        body: JSON.stringify({ name: name, public: $('makePublic').checked, description: '複数のプレイリストを横断シャッフルして作成' })
+      });
+    } catch (e) {
+      playlist = await api('/users/' + encodeURIComponent(myUserId) + '/playlists', {
+        method: 'POST',
+        body: JSON.stringify({ name: name, public: $('makePublic').checked, description: '複数のプレイリストを横断シャッフルして作成' })
+      });
+    }
+    log('プレイリスト「' + name + '」を作成しました。曲を追加中…');
+
+    /* 100曲ずつ追加（現行の /items、失敗時は旧 /tracks） */
+    let useItems = true;
+    for (let i = 0; i < shuffled.length; i += 100) {
+      const chunk = shuffled.slice(i, i + 100);
+      if (useItems) {
+        try {
+          await api('/playlists/' + playlist.id + '/items', { method: 'POST', body: JSON.stringify({ uris: chunk }) });
+        } catch (e) {
+          if (e.status === 404 || e.status === 405) { useItems = false; } else { throw e; }
+        }
+      }
+      if (!useItems) {
+        await api('/playlists/' + playlist.id + '/tracks', { method: 'POST', body: JSON.stringify({ uris: chunk }) });
+      }
+      log('  ' + Math.min(i + 100, shuffled.length) + ' / ' + shuffled.length + '曲 追加済み');
+    }
+
+    const url = (playlist.external_urls && playlist.external_urls.spotify) || ('https://open.spotify.com/playlist/' + playlist.id);
+    $('resultLine').innerHTML = '完了しました： <a href="' + url + '" target="_blank" rel="noopener">' + name + '</a>（' + shuffled.length + '曲）';
+    log('完了！');
+  } catch (e) {
+    log('エラー: ' + e.message);
+  } finally {
+    btn.disabled = false;
+  }
+}
+
+/* ===== 初期化 ===== */
+(async function init() {
+  $('redirectUri').textContent = redirectUri();
+  if (window.location.protocol === 'file:') $('fileWarning').classList.remove('hidden');
+  const savedId = localStorage.getItem('spotify_client_id');
+  if (savedId) $('clientId').value = savedId;
+
+  $('loginBtn').addEventListener('click', startLogin);
+  $('shuffleBtn').addEventListener('click', runShuffle);
+  $('logoutBtn').addEventListener('click', () => window.location.reload());
+
+  const params = new URLSearchParams(window.location.search);
+  if (params.has('error')) {
+    $('loginStatus').textContent = 'ログインがキャンセルされました (' + params.get('error') + ')';
+    history.replaceState({}, '', redirectUri());
+    return;
+  }
+  if (params.has('code')) {
+    if (params.get('state') !== sessionStorage.getItem('oauth_state')) {
+      $('loginStatus').textContent = 'stateが一致しません。もう一度ログインしてください。';
+      sessionStorage.removeItem('pkce_verifier');
+      sessionStorage.removeItem('oauth_state');
+      history.replaceState({}, '', redirectUri());
+      return;
+    }
+    $('loginStatus').textContent = 'ログイン処理中…';
+    try {
+      await exchangeCode(params.get('code'));
+      history.replaceState({}, '', redirectUri());
+      $('setupCard').classList.add('hidden');
+      $('mainCard').classList.remove('hidden');
+      await loadPlaylists();
+    } catch (e) {
+      $('loginStatus').textContent = 'ログインに失敗しました: ' + e.message;
+      history.replaceState({}, '', redirectUri());
+    }
+  }
+})();
+</script>
+</body>
+</html>
